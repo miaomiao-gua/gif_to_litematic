@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import argparse
 import json
 import math
@@ -7,50 +8,20 @@ import time
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-
-from PIL import Image
+from collections import Counter
+from PIL import Image, ImageTk
+import cv2
 from nbt.nbt import NBTFile, TAG_Compound, TAG_List, TAG_String, TAG_Int, TAG_Long, TAG_Long_Array
 
+# ========== 版本数据 ==========
 VERSION_DATA = {
-    "1.20.5": 3839,
-    "1.20.4": 3700,
-    "1.20.3": 3698,
-    "1.20.2": 3578,
     "1.20.1": 3465,
-    "1.20": 3463,
-    "1.19.4": 3536,
-    "1.19.3": 3519,
-    "1.19.2": 3519,
-    "1.19.1": 3518,
-    "1.19": 3517,
-    "1.18.2": 3343,
-    "1.18.1": 3340,
-    "1.18": 3339,
-    "1.17.1": 2730,
-    "1.17": 2729,
-    "1.16.5": 2586,
-    "1.16.4": 2584,
-    "1.16.3": 2580,
-    "1.16.2": 2578,
-    "1.16.1": 2568,
-    "1.16": 2567,
-    "1.15.2": 2230,
-    "1.15.1": 2227,
-    "1.15": 2226,
-    "1.14.4": 1976,
-    "1.14.3": 1968,
-    "1.14.2": 1963,
-    "1.14.1": 1957,
-    "1.14": 1952,
-    "1.13.2": 1631,
-    "1.13.1": 1628,
-    "1.13": 1625,
-    "1.12.2": 1343,
-    "1.12.1": 1341,
-    "1.12": 1340,
+    "1.20.4": 3700,
+    "1.21": 3953,
+    "1.21.1": 3955,
 }
-LATEST_DATA_VERSION = max(VERSION_DATA.values())
 
+# ========== 默认颜色映射 ==========
 DEFAULT_COLOR_MAP = {
     (255,255,255): "minecraft:white_concrete",
     (240,118,19): "minecraft:orange_concrete",
@@ -82,43 +53,33 @@ DEFAULT_COLOR_MAP = {
 def hex_to_rgb(hex_str):
     hex_str = hex_str.lstrip('#')
     if len(hex_str) != 6:
-        raise ValueError(f"无效的颜色格式: {hex_str}")
+        raise ValueError(f"Invalid color: {hex_str}")
     return tuple(int(hex_str[i:i+2], 16) for i in (0,2,4))
 
-def color_distance(c1, c2):
-    return sum((a-b)**2 for a,b in zip(c1,c2))
+def color_distance(a, b):
+    return sum((x-y)**2 for x, y in zip(a, b))
 
-def get_block_for_color(rgb, custom_map=None, color_cache=None):
-    if color_cache is not None and rgb in color_cache:
-        return color_cache[rgb]
-    block = None
+def get_block_for_color(rgb, custom_map=None):
     if custom_map:
         if rgb in custom_map:
-            block = custom_map[rgb]
-            if color_cache is not None:
-                color_cache[rgb] = block
-            return block
+            return custom_map[rgb]
+        best = None
         best_dist = float('inf')
-        for col, blk in custom_map.items():
+        for col, block in custom_map.items():
             d = color_distance(rgb, col)
             if d < best_dist:
                 best_dist = d
-                block = blk
-        if block is not None:
-            if color_cache is not None:
-                color_cache[rgb] = block
-            return block
-
+                best = block
+        if best is not None:
+            return best
+    best = None
     best_dist = float('inf')
-    best_block = None
-    for col, blk in DEFAULT_COLOR_MAP.items():
+    for col, block in DEFAULT_COLOR_MAP.items():
         d = color_distance(rgb, col)
         if d < best_dist:
             best_dist = d
-            best_block = blk
-    if color_cache is not None:
-        color_cache[rgb] = best_block
-    return best_block
+            best = block
+    return best if best else "minecraft:white_concrete"
 
 def pack_block_states(indices, bits_per_entry):
     if not indices:
@@ -146,14 +107,7 @@ def pack_block_states(indices, bits_per_entry):
     return long_array
 
 def build_litematic(version_str, region_data, metadata):
-    try:
-        data_version = int(version_str)
-    except ValueError:
-        data_version = VERSION_DATA.get(version_str)
-        if data_version is None:
-            print(f"警告：未知版本 '{version_str}'，使用最新数据版本 {LATEST_DATA_VERSION}")
-            data_version = LATEST_DATA_VERSION
-
+    data_version = VERSION_DATA.get(version_str, 3465)
     size = region_data['size']
     total_volume = size[0] * size[1] * size[2]
 
@@ -197,7 +151,6 @@ def build_litematic(version_str, region_data, metadata):
     region["Size"] = reg_size
 
     palette_list = TAG_List(TAG_Compound)
-    palette_list.value = []
     for item in region_data['palette']:
         comp = TAG_Compound()
         comp["Name"] = TAG_String(item)
@@ -221,20 +174,15 @@ def build_litematic(version_str, region_data, metadata):
     root["Regions"] = regions
     return root
 
-def load_palette_file(path):
-    with open(path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-    custom_map = {}
-    for color_hex, block in data.items():
-        rgb = hex_to_rgb(color_hex)
-        custom_map[rgb] = block
-    return custom_map
+# ========== 图像处理 ==========
+def resize_to_target(img, target_w, target_h):
+    if target_w <= 0 or target_h <= 0:
+        return img
+    return img.resize((target_w, target_h), Image.LANCZOS)
 
-def convert_gif(gif_path, output_path, target_width, target_height, rotate, axis, direction, first_frame,
-                version, palette_path=None, pos=(0,0,0), callback=None):
-    if callback:
-        callback("读取 GIF...")
-    gif = Image.open(gif_path)
+# ========== 帧提取 ==========
+def load_gif_frames(path):
+    gif = Image.open(path)
     frames = []
     try:
         while True:
@@ -243,275 +191,481 @@ def convert_gif(gif_path, output_path, target_width, target_height, rotate, axis
             gif.seek(gif.tell() + 1)
     except EOFError:
         pass
-    if not frames:
-        raise Exception("GIF 中没有帧")
+    return frames
 
+def load_video_frames(path, max_frames=300):
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频: {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total == 0:
+        raise RuntimeError("视频帧数为0")
+    step = max(1, total // max_frames) if total > max_frames else 1
+    frames = []
+    count = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if count % step == 0:
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img = Image.fromarray(frame_rgb)
+            frames.append(img)
+            if len(frames) >= max_frames:
+                break
+        count += 1
+    cap.release()
+    return frames
+
+def load_frames_from_file(path, max_frames=300):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == '.gif':
+        return load_gif_frames(path)
+    elif ext in ('.mp4', '.avi', '.mov', '.mkv', '.webm'):
+        return load_video_frames(path, max_frames)
+    else:
+        raise ValueError(f"不支持的文件格式: {ext}")
+
+# ========== 核心转换 ==========
+def convert_frames_to_litematic(frames, target_w, target_h, rotate_angle, orientation, first_frame, version,
+                                custom_map, callback=None):
+    if not frames:
+        raise ValueError("帧列表为空！")
     if first_frame:
         frames = frames[:1]
 
-    W, H = frames[0].size
-    F = len(frames)
-    if callback:
-        callback(f"处理 {W}x{H}, {F} 帧")
-
-    custom_map = None
-    if palette_path and os.path.exists(palette_path):
-        try:
-            custom_map = load_palette_file(palette_path)
-            if callback:
-                callback(f"加载调色板：{len(custom_map)} 种颜色")
-        except json.JSONDecodeError as e:
-            raise ValueError(f"调色板 JSON 格式错误：{e}")
-        except Exception as e:
-            raise ValueError(f"读取调色板失败：{e}")
-
-    scale_x = target_width / W
-    scale_y = target_height / H
-    new_W = max(1, int(round(W * scale_x)))
-    new_H = max(1, int(round(H * scale_y)))
-    if scale_x != 1.0 or scale_y != 1.0:
-        frames = [frame.resize((new_W, new_H), Image.NEAREST) for frame in frames]
-
-    rotated_frames = []
-    for frame in frames:
-        if rotate == 90:
-            rotated = frame.rotate(-90, expand=True)
-        elif rotate == 180:
-            rotated = frame.rotate(180, expand=True)
-        elif rotate == 270:
-            rotated = frame.rotate(90, expand=True)
-        else:
-            rotated = frame
-        rotated_frames.append(rotated)
-
-    final_W, final_H = rotated_frames[0].size
-    if callback:
-        callback(f"最终尺寸 {final_W}x{final_H}")
-
-    if axis == 'x':
-        size_x = F
-        size_y = final_H
-        size_z = final_W
-    elif axis == 'y':
-        size_x = final_W
-        size_y = F
-        size_z = final_H
-    elif axis == 'z':
-        size_x = final_W
-        size_y = final_H
-        size_z = F
+    # 缩放到目标尺寸
+    if target_w > 0 and target_h > 0:
+        if callback:
+            callback(f"缩放至 {target_w}x{target_h}")
+        frames = [resize_to_target(f, target_w, target_h) for f in frames]
     else:
-        raise ValueError(f"不支持的轴: {axis}")
+        if callback:
+            callback("保持原始尺寸")
 
-    total_blocks = size_x * size_y * size_z
+    # 旋转
+    if rotate_angle != 0:
+        rot_frames = [f.rotate(-rotate_angle, expand=True) for f in frames]
+        frames = rot_frames
+
+    fW, fH = frames[0].size
+    F = len(frames)
+
     if callback:
-        callback(f"总块数 {total_blocks}")
+        callback(f"帧尺寸: {fW}x{fH}, 帧数: {F}")
 
     palette = ["minecraft:air"]
     block_to_idx = {"minecraft:air": 0}
-    frame_pixels = [frame.load() for frame in rotated_frames]
-    indices = [0] * total_blocks
+    frame_blocks = []
+    for frame in frames:
+        px = frame.load()
+        rows = []
+        for y in range(fH):
+            row = []
+            for x in range(fW):
+                rgb = px[x, y]
+                block = get_block_for_color(rgb, custom_map)
+                if block not in block_to_idx:
+                    block_to_idx[block] = len(palette)
+                    palette.append(block)
+                row.append(block_to_idx[block])
+            rows.append(row)
+        frame_blocks.append(rows)
 
-    frame_range = range(F) if direction == 1 else range(F-1, -1, -1)
+    if callback:
+        callback(f"调色板大小: {len(palette)}")
 
-    color_cache = {}
-    idx = 0
-    last_percent = -1
-    total_iter = total_blocks
+    if orientation == 'x+':
+        size = (F, fH, fW)
+        indices = [0] * (F * fH * fW)
+        for x in range(F):
+            frame = frame_blocks[x]
+            for z in range(fW):
+                for y in range(fH):
+                    idx = x + y * F + z * F * fH
+                    indices[idx] = frame[y][z]
+        pos = (0, 0, 0)
 
-    if axis == 'x':
-        for y in range(size_y):
-            for z in range(size_z):
-                for x in frame_range:
-                    rgb = frame_pixels[x][z, y]
-                    block = get_block_for_color(rgb, custom_map, color_cache)
-                    if block not in block_to_idx:
-                        block_to_idx[block] = len(palette)
-                        palette.append(block)
-                    indices[idx] = block_to_idx[block]
-                    idx += 1
-                    if callback and idx % max(1, total_iter // 100) == 0:
-                        percent = int(idx / total_iter * 100)
-                        if percent != last_percent:
-                            callback(f"映射颜色... {percent}%")
-                            last_percent = percent
-    elif axis == 'y':
-        for y in frame_range:
-            for z in range(size_z):
-                for x in range(size_x):
-                    rgb = frame_pixels[y][x, z]
-                    block = get_block_for_color(rgb, custom_map, color_cache)
-                    if block not in block_to_idx:
-                        block_to_idx[block] = len(palette)
-                        palette.append(block)
-                    indices[idx] = block_to_idx[block]
-                    idx += 1
-                    if callback and idx % max(1, total_iter // 100) == 0:
-                        percent = int(idx / total_iter * 100)
-                        if percent != last_percent:
-                            callback(f"映射颜色... {percent}%")
-                            last_percent = percent
+    elif orientation == 'x-':
+        size = (F, fH, fW)
+        indices = [0] * (F * fH * fW)
+        for x in range(F):
+            frame = frame_blocks[F - 1 - x]
+            for z in range(fW):
+                for y in range(fH):
+                    idx = x + y * F + z * F * fH
+                    indices[idx] = frame[y][z]
+        pos = (-F, 0, 0)
+
+    elif orientation == 'y+':
+        size = (fW, F, fH)
+        indices = [0] * (fW * F * fH)
+        for y in range(F):
+            frame = frame_blocks[y]
+            for z in range(fH):
+                for x in range(fW):
+                    idx = x + y * fW + z * fW * F
+                    indices[idx] = frame[z][x]
+        pos = (0, 0, 0)
+
+    elif orientation == 'y-':
+        size = (fW, F, fH)
+        indices = [0] * (fW * F * fH)
+        for y in range(F):
+            frame = frame_blocks[F - 1 - y]
+            for z in range(fH):
+                for x in range(fW):
+                    idx = x + y * fW + z * fW * F
+                    indices[idx] = frame[z][x]
+        pos = (0, -F, 0)
+
+    elif orientation == 'z+':
+        size = (fW, fH, F)
+        indices = [0] * (fW * fH * F)
+        for z in range(F):
+            frame = frame_blocks[z]
+            for y in range(fH):
+                for x in range(fW):
+                    idx = x + y * fW + z * fW * fH
+                    indices[idx] = frame[y][x]
+        pos = (0, 0, 0)
+
+    elif orientation == 'z-':
+        size = (fW, fH, F)
+        indices = [0] * (fW * fH * F)
+        for z in range(F):
+            frame = frame_blocks[F - 1 - z]
+            for y in range(fH):
+                for x in range(fW):
+                    idx = x + y * fW + z * fW * fH
+                    indices[idx] = frame[y][x]
+        pos = (0, 0, -F)
+
     else:
-        for y in range(size_y):
-            for z in frame_range:
-                for x in range(size_x):
-                    rgb = frame_pixels[z][x, y]
-                    block = get_block_for_color(rgb, custom_map, color_cache)
-                    if block not in block_to_idx:
-                        block_to_idx[block] = len(palette)
-                        palette.append(block)
-                    indices[idx] = block_to_idx[block]
-                    idx += 1
-                    if callback and idx % max(1, total_iter // 100) == 0:
-                        percent = int(idx / total_iter * 100)
-                        if percent != last_percent:
-                            callback(f"映射颜色... {percent}%")
-                            last_percent = percent
+        raise ValueError(f"未知方向: {orientation}")
 
-    non_air_blocks = sum(1 for i in indices if i != 0)
-
-    region_data = {
-        'size': [size_x, size_y, size_z],
-        'position': list(pos),
-        'palette': palette,
-        'indices': indices,
-        'total_blocks': non_air_blocks
-    }
-
-    metadata = {
-        "Name": os.path.basename(gif_path),
-        "Author": "GIF Converter",
-        "Description": f"Converted from {os.path.basename(gif_path)} ({axis.upper()}-axis time, {'forward' if direction==1 else 'reverse'})",
-        "TimeCreated": int(time.time()),
-        "TimeModified": int(time.time())
-    }
-
+    total_blocks = sum(1 for i in indices if i != 0)
     if callback:
-        callback("构建 Litematica 文件...")
-    nbt = build_litematic(version, region_data, metadata)
-    if callback:
-        callback("写入文件...")
-    nbt.write_file(output_path)
-    if callback:
-        callback("完成！")
-    return True
+        callback(f"非空气块数: {total_blocks}")
 
-class Gif2LitematicaGUI:
+    return indices, palette, size, pos
+
+def convert_file(file_path, output_path, target_w, target_h, orientation, first_frame, version,
+                 palette_path=None, rotate_angle=0, max_frames=300, callback=None):
+    try:
+        if callback:
+            callback("读取文件...")
+        frames = load_frames_from_file(file_path, max_frames)
+        if not frames:
+            raise RuntimeError("未能提取任何帧")
+        if callback:
+            callback(f"共 {len(frames)} 帧")
+
+        custom_map = None
+        if palette_path and os.path.exists(palette_path):
+            with open(palette_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            custom_map = {}
+            for color_hex, block in data.items():
+                rgb = hex_to_rgb(color_hex)
+                custom_map[rgb] = block
+            if callback:
+                callback(f"加载调色板: {len(custom_map)} 色")
+
+        if callback:
+            callback("生成投影数据...")
+        indices, palette, size, pos = convert_frames_to_litematic(
+            frames, target_w, target_h, rotate_angle, orientation, first_frame, version,
+            custom_map, callback
+        )
+
+        region_data = {
+            'size': list(size),
+            'position': list(pos),
+            'palette': palette,
+            'indices': indices,
+            'total_blocks': sum(1 for i in indices if i != 0),
+        }
+
+        metadata = {
+            "Name": os.path.basename(file_path),
+            "Author": "GIF/Video Converter",
+            "Description": f"{os.path.basename(file_path)} ({orientation})",
+            "TimeCreated": int(time.time()),
+            "TimeModified": int(time.time()),
+        }
+
+        if callback:
+            callback("构建 Litematica 文件...")
+        nbt = build_litematic(version, region_data, metadata)
+
+        if callback:
+            callback("写入文件...")
+        nbt.write_file(output_path)
+        if callback:
+            callback("完成！")
+        return True
+
+    except Exception as e:
+        if callback:
+            callback(f"错误: {e}")
+        raise
+
+# ========== 预览窗口（无像素化） ==========
+class PreviewWindow:
+    def __init__(self, parent, frames, rotate_var, target_w_var, target_h_var):
+        self.parent = parent
+        self.original_frames = frames
+        self.rotate_var = rotate_var
+        self.target_w_var = target_w_var
+        self.target_h_var = target_h_var
+        self.current_index = 0
+        self.playing = False
+        self.show_original_frame = False
+
+        self.window = tk.Toplevel(parent)
+        self.window.title("帧预览 - 原始/缩放对比")
+        self.window.geometry("900x800")
+
+        # 控制区域
+        control_frame = tk.Frame(self.window)
+        control_frame.pack(pady=10, fill=tk.X)
+
+        self.btn_prev = tk.Button(control_frame, text="◀ 上一帧", command=self.prev_frame)
+        self.btn_prev.pack(side=tk.LEFT, padx=5)
+
+        self.btn_play = tk.Button(control_frame, text="▶ 播放", command=self.toggle_play)
+        self.btn_play.pack(side=tk.LEFT, padx=5)
+
+        self.btn_next = tk.Button(control_frame, text="下一帧 ▶", command=self.next_frame)
+        self.btn_next.pack(side=tk.LEFT, padx=5)
+
+        self.lbl_frame = tk.Label(control_frame, text="帧 0 / 0")
+        self.lbl_frame.pack(side=tk.LEFT, padx=10)
+
+        # 旋转控制
+        rot_frame = tk.Frame(self.window)
+        rot_frame.pack(pady=5, fill=tk.X)
+        tk.Button(rot_frame, text="↺ 左旋90°", command=lambda: self.adjust_rotate(-90)).pack(side=tk.LEFT, padx=5)
+        tk.Button(rot_frame, text="↻ 右旋90°", command=lambda: self.adjust_rotate(90)).pack(side=tk.LEFT, padx=5)
+        tk.Button(rot_frame, text="⟲ 重置", command=lambda: self.adjust_rotate(0)).pack(side=tk.LEFT, padx=5)
+        self.lbl_rotate = tk.Label(rot_frame, text=f"旋转: {self.rotate_var.get()}°")
+        self.lbl_rotate.pack(side=tk.LEFT, padx=10)
+
+        # 显示模式控制
+        mode_frame = tk.Frame(self.window)
+        mode_frame.pack(pady=5, fill=tk.X)
+        self.chk_original = tk.Checkbutton(mode_frame, text="显示原始帧（不缩放）", command=self.toggle_original_frame)
+        self.chk_original.pack(side=tk.LEFT, padx=10)
+
+        # 尺寸信息
+        self.lbl_size_info = tk.Label(self.window, text="", font=("Arial", 10))
+        self.lbl_size_info.pack(pady=2)
+
+        # 图像显示
+        self.canvas = tk.Canvas(self.window, bg='gray', width=600, height=450)
+        self.canvas.pack(pady=10, expand=True, fill=tk.BOTH)
+
+        # 滑块
+        scale_frame = tk.Frame(self.window)
+        scale_frame.pack(fill=tk.X, padx=20, pady=5)
+        self.slider = tk.Scale(scale_frame, from_=0, to=len(self.original_frames)-1, orient=tk.HORIZONTAL,
+                               command=self.slider_changed)
+        self.slider.pack(fill=tk.X)
+
+        # 绑定变量变化
+        self.rotate_var.trace_add("write", lambda *args: self.update_display())
+        self.target_w_var.trace_add("write", lambda *args: self.update_display())
+        self.target_h_var.trace_add("write", lambda *args: self.update_display())
+
+        self.update_display()
+        self.window.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def on_close(self):
+        self.playing = False
+        self.window.destroy()
+
+    def adjust_rotate(self, delta):
+        new_val = (self.rotate_var.get() + delta) % 360
+        self.rotate_var.set(new_val)
+
+    def toggle_original_frame(self):
+        self.show_original_frame = not self.show_original_frame
+        self.update_display()
+
+    def slider_changed(self, value):
+        self.current_index = int(value)
+        self.update_display()
+
+    def get_current_frame(self):
+        idx = self.current_index % len(self.original_frames)
+        img = self.original_frames[idx].copy()
+
+        if self.show_original_frame:
+            mode = "原始"
+            size_str = f"{img.width}x{img.height}"
+        else:
+            tw = self.target_w_var.get()
+            th = self.target_h_var.get()
+            if tw > 0 and th > 0:
+                img = resize_to_target(img, tw, th)
+                mode = "缩放"
+                size_str = f"{tw}x{th}"
+            else:
+                mode = "原始"
+                size_str = f"{img.width}x{img.height}"
+
+        angle = self.rotate_var.get()
+        if angle != 0:
+            img = img.rotate(angle, expand=True)
+
+        self.lbl_size_info.config(text=f"显示模式: {mode}  |  尺寸: {size_str}")
+
+        return img
+
+    def update_display(self, *args):
+        if not self.original_frames:
+            return
+        img = self.get_current_frame()
+        canvas_w = self.canvas.winfo_width() if self.canvas.winfo_width() > 1 else 600
+        canvas_h = self.canvas.winfo_height() if self.canvas.winfo_height() > 1 else 450
+        img.thumbnail((canvas_w-20, canvas_h-20), Image.LANCZOS)
+        self.tk_img = ImageTk.PhotoImage(img)
+        self.canvas.delete("all")
+        self.canvas.create_image(canvas_w//2, canvas_h//2, anchor=tk.CENTER, image=self.tk_img)
+        self.lbl_frame.config(text=f"帧 {self.current_index+1} / {len(self.original_frames)}")
+        self.slider.set(self.current_index)
+
+    def prev_frame(self):
+        if self.original_frames:
+            self.current_index = (self.current_index - 1) % len(self.original_frames)
+            self.update_display()
+
+    def next_frame(self):
+        if self.original_frames:
+            self.current_index = (self.current_index + 1) % len(self.original_frames)
+            self.update_display()
+
+    def toggle_play(self):
+        if self.playing:
+            self.playing = False
+            self.btn_play.config(text="▶ 播放")
+        else:
+            self.playing = True
+            self.btn_play.config(text="⏸ 暂停")
+            self.play_loop()
+
+    def play_loop(self):
+        if not self.playing:
+            return
+        self.next_frame()
+        self.window.after(200, self.play_loop)
+
+# ========== 主GUI ==========
+class Gif2LitematicaAdvancedGUI:
     def __init__(self, root):
         self.root = root
-        root.title("GIF 转 Litematica")
-        root.geometry("600x600")
+        root.title("GIF/视频 → Litematica 投影 (指定输出尺寸)")
+        root.geometry("750x750")
         root.resizable(False, False)
 
-        self.default_rotate = 0
-        self.default_size = 16
-        self.default_version = "1.20.1"
-        self.default_axis = "y"
-
-        self.gif_path = tk.StringVar()
+        self.file_path = tk.StringVar()
         self.output_path = tk.StringVar()
         self.palette_path = tk.StringVar()
-        self.size = tk.IntVar(value=self.default_size)          
-        self.rotate = tk.IntVar(value=self.default_rotate)
-        self.axis = tk.StringVar(value=self.default_axis)
+        self.target_w = tk.IntVar(value=64)
+        self.target_h = tk.IntVar(value=64)
+        self.orientation = tk.StringVar(value="z+")
         self.first_frame = tk.BooleanVar(value=False)
-        self.version = tk.StringVar(value=self.default_version)
-        self.pos_x = tk.IntVar(value=0)
-        self.pos_y = tk.IntVar(value=0)
-        self.pos_z = tk.IntVar(value=0)
-        self.direction = tk.IntVar(value=1)
+        self.version = tk.StringVar(value="1.20.1")
+        self.rotate_angle = tk.IntVar(value=0)
+        self.max_frames = tk.IntVar(value=300)
 
-        self.main_frame = tk.Frame(root)
-        self.main_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self.frames_cache = None
+        self.preview_window = None
 
         self.create_widgets()
 
     def create_widgets(self):
-        tk.Label(self.main_frame, text="GIF → Litematica (选择时间轴方向)", font=("Arial", 16)).pack(pady=(0,10))
+        tk.Label(self.root, text="GIF/视频 → Litematica 投影 (指定输出尺寸)", font=("Arial", 16)).pack(pady=10)
 
-        f1 = tk.Frame(self.main_frame); f1.pack(pady=4, fill="x")
-        tk.Label(f1, text="GIF文件路径:", width=12, anchor="w").pack(side="left")
-        tk.Entry(f1, textvariable=self.gif_path).pack(side="left", expand=True, fill="x")
-        tk.Button(f1, text="浏览...", command=self.browse_gif).pack(side="right")
+        f1 = tk.Frame(self.root); f1.pack(fill="x", padx=20, pady=2)
+        tk.Label(f1, text="输入文件:", width=12).pack(side="left")
+        tk.Entry(f1, textvariable=self.file_path, width=30).pack(side="left", expand=True, fill="x")
+        tk.Button(f1, text="浏览...", command=self.browse_file).pack(side="right")
 
-        f2 = tk.Frame(self.main_frame); f2.pack(pady=4, fill="x")
-        tk.Label(f2, text="文件输出路径:", width=12, anchor="w").pack(side="left")
-        tk.Entry(f2, textvariable=self.output_path).pack(side="left", expand=True, fill="x")
+        f2 = tk.Frame(self.root); f2.pack(fill="x", padx=20, pady=2)
+        tk.Label(f2, text="输出路径:", width=12).pack(side="left")
+        tk.Entry(f2, textvariable=self.output_path, width=30).pack(side="left", expand=True, fill="x")
         tk.Button(f2, text="浏览...", command=self.browse_output).pack(side="right")
 
-        f3 = tk.Frame(self.main_frame); f3.pack(pady=4, fill="x")
-        tk.Label(f3, text="自定义调色板:", width=12, anchor="w").pack(side="left")
-        tk.Entry(f3, textvariable=self.palette_path).pack(side="left", expand=True, fill="x")
-        tk.Button(f3, text="选择...", command=self.browse_palette).pack(side="right")
+        f3 = tk.Frame(self.root); f3.pack(fill="x", padx=20, pady=2)
+        tk.Label(f3, text="调色板 JSON:", width=12).pack(side="left")
+        tk.Entry(f3, textvariable=self.palette_path, width=30).pack(side="left", expand=True, fill="x")
+        tk.Button(f3, text="浏览...", command=self.browse_palette).pack(side="right")
 
-        f_size = tk.Frame(self.main_frame); f_size.pack(pady=4, fill="x")
-        tk.Label(f_size, text="边长 (方块):", width=12, anchor="w").pack(side="left")
-        tk.Entry(f_size, textvariable=self.size, width=6).pack(side="left")
-        tk.Label(f_size, text="（正方形，宽=高=此值）", fg="gray").pack(side="left", padx=6)
+        f4 = tk.Frame(self.root); f4.pack(fill="x", padx=20, pady=5)
+        tk.Label(f4, text="输出尺寸 (宽x高):").pack(side="left")
+        tk.Entry(f4, textvariable=self.target_w, width=6).pack(side="left", padx=5)
+        tk.Label(f4, text="x").pack(side="left")
+        tk.Entry(f4, textvariable=self.target_h, width=6).pack(side="left", padx=5)
+        tk.Label(f4, text="(像素)").pack(side="left", padx=5)
 
-        f5 = tk.Frame(self.main_frame); f5.pack(pady=4, fill="x")
-        tk.Label(f5, text="旋转角度(逆时针):", width=12, anchor="w").pack(side="left")
+        f5 = tk.Frame(self.root); f5.pack(fill="x", padx=20, pady=5)
+        tk.Label(f5, text="旋转角度:").pack(side="left")
         for angle in [0, 90, 180, 270]:
-            tk.Radiobutton(f5, text=f"{angle}°", variable=self.rotate, value=angle).pack(side="left", padx=2)
+            tk.Radiobutton(f5, text=f"{angle}°", variable=self.rotate_angle, value=angle).pack(side="left", padx=5)
 
-        f_axis = tk.Frame(self.main_frame); f_axis.pack(pady=4, fill="x")
-        tk.Label(f_axis, text="时间轴方向:", width=12, anchor="w").pack(side="left")
-        for ax in ['X', 'Y', 'Z']:
-            tk.Radiobutton(f_axis, text=ax, variable=self.axis, value=ax.lower()).pack(side="left", padx=8)
+        f6 = tk.Frame(self.root); f6.pack(fill="x", padx=20, pady=5)
+        tk.Label(f6, text="方向:").pack(side="left")
+        for label, val in [("Z+", "z+"), ("Z-", "z-"), ("Y+", "y+"), ("Y-", "y-"), ("X+", "x+"), ("X-", "x-")]:
+            tk.Radiobutton(f6, text=label, variable=self.orientation, value=val).pack(side="left", padx=5)
 
-        f_dir = tk.Frame(self.main_frame); f_dir.pack(pady=4, fill="x")
-        tk.Label(f_dir, text="方向:", width=12, anchor="w").pack(side="left")
-        tk.Radiobutton(f_dir, text="正向 (+)", variable=self.direction, value=1).pack(side="left", padx=8)
-        tk.Radiobutton(f_dir, text="反向 (-)", variable=self.direction, value=-1).pack(side="left", padx=8)
+        f7 = tk.Frame(self.root); f7.pack(fill="x", padx=20, pady=5)
+        tk.Checkbutton(f7, text="仅第一帧", variable=self.first_frame).pack(side="left")
+        tk.Label(f7, text="最大帧数:").pack(side="left", padx=(10,0))
+        tk.Entry(f7, textvariable=self.max_frames, width=6).pack(side="left", padx=5)
 
-        f_pos = tk.Frame(self.main_frame); f_pos.pack(pady=4, fill="x")
-        tk.Label(f_pos, text="放置坐标:", width=12, anchor="w").pack(side="left")
-        tk.Label(f_pos, text="X:").pack(side="left")
-        tk.Entry(f_pos, textvariable=self.pos_x, width=5).pack(side="left", padx=2)
-        tk.Label(f_pos, text="Y:").pack(side="left")
-        tk.Entry(f_pos, textvariable=self.pos_y, width=5).pack(side="left", padx=2)
-        tk.Label(f_pos, text="Z:").pack(side="left")
-        tk.Entry(f_pos, textvariable=self.pos_z, width=5).pack(side="left", padx=2)
+        f8 = tk.Frame(self.root); f8.pack(fill="x", padx=20, pady=5)
+        tk.Label(f8, text="MC 版本:").pack(side="left")
+        tk.Entry(f8, textvariable=self.version, width=10).pack(side="left", padx=5)
 
-        tk.Checkbutton(self.main_frame, text="仅转换第一帧（测试）", variable=self.first_frame).pack(pady=4)
+        btn_frame = tk.Frame(self.root)
+        btn_frame.pack(pady=10)
+        self.btn_preview = tk.Button(btn_frame, text="预览帧", command=self.preview_frames, bg="#2196F3", fg="white")
+        self.btn_preview.pack(side=tk.LEFT, padx=5)
+        self.btn_convert = tk.Button(btn_frame, text="开始转换", command=self.start_conversion, bg="#4CAF50", fg="white")
+        self.btn_convert.pack(side=tk.LEFT, padx=5)
 
-        f_ver = tk.Frame(self.main_frame); f_ver.pack(pady=4, fill="x")
-        tk.Label(f_ver, text="Minecraft 版本:", width=12, anchor="w").pack(side="left")
+        self.log = tk.Text(self.root, height=10, state="disabled")
+        self.log.pack(fill="both", expand=True, padx=20, pady=5)
 
-        version_list = ["latest"] + sorted(VERSION_DATA.keys(), key=lambda v: [int(x) for x in v.split('.')])
-        self.version_combo = ttk.Combobox(f_ver, textvariable=self.version, values=version_list, width=14)
-        self.version_combo.pack(side="left")
-        self.version_combo.set(self.default_version)
+        self.progress = ttk.Progressbar(self.root, mode="indeterminate")
+        self.progress.pack(fill="x", padx=20, pady=5)
 
-        tk.Label(f_ver, text="（或直接输入数据版本号）", fg="gray").pack(side="left", padx=6)
+    def log_msg(self, msg):
+        self.log.config(state="normal")
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+        self.root.update()
 
-        self.btn_convert = tk.Button(
-            self.main_frame,
-            text="开始转换",
-            command=self.start_conversion,
-            bg="#4CAF50",
-            fg="white",
-            font=("Arial", 14, "bold"),
-            height=1,
-            width=20
+    def browse_file(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Media files", "*.gif *.mp4 *.avi *.mov *.mkv *.webm"),
+                       ("GIF files", "*.gif"),
+                       ("Video files", "*.mp4 *.avi *.mov *.mkv *.webm")]
         )
-        self.btn_convert.pack(pady=12)
-
-        self.status_label = tk.Label(self.main_frame, text="就绪", relief="sunken", anchor="w")
-        self.status_label.pack(fill="x", pady=(5,0))
-
-        self.progress = ttk.Progressbar(self.main_frame, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(0,5))
-
-    def browse_gif(self):
-        path = filedialog.askopenfilename(filetypes=[("GIF files", "*.gif")])
         if path:
-            self.gif_path.set(path)
-            base = os.path.splitext(path)[0]
-            self.output_path.set(base + ".litematic")
+            self.file_path.set(path)
+            self.output_path.set(os.path.splitext(path)[0] + ".litematic")
+            self.frames_cache = None
+            if self.preview_window:
+                self.preview_window.on_close()
 
     def browse_output(self):
-        path = filedialog.asksaveasfilename(defaultextension=".litematic", filetypes=[("Litematic files", "*.litematic")])
+        path = filedialog.asksaveasfilename(defaultextension=".litematic",
+                                            filetypes=[("Litematic files", "*.litematic")])
         if path:
             self.output_path.set(path)
 
@@ -520,56 +674,78 @@ class Gif2LitematicaGUI:
         if path:
             self.palette_path.set(path)
 
-    def update_status(self, text):
-        self.status_label.config(text=text)
+    def preview_frames(self):
+        path = self.file_path.get().strip()
+        if not path:
+            messagebox.showerror("错误", "请先选择文件")
+            return
+        if not os.path.exists(path):
+            messagebox.showerror("错误", "文件不存在")
+            return
+
+        if self.frames_cache is None:
+            try:
+                self.log_msg("加载帧...")
+                self.frames_cache = load_frames_from_file(path, self.max_frames.get())
+                self.log_msg(f"加载了 {len(self.frames_cache)} 帧")
+            except Exception as e:
+                messagebox.showerror("加载失败", str(e))
+                self.log_msg(f"错误: {e}")
+                return
+
+        if not self.frames_cache:
+            messagebox.showerror("错误", "未能提取任何帧")
+            return
+
+        if self.preview_window:
+            self.preview_window.on_close()
+
+        self.preview_window = PreviewWindow(self.root, self.frames_cache,
+                                            self.rotate_angle,
+                                            self.target_w, self.target_h)
 
     def start_conversion(self):
-        gif = self.gif_path.get().strip()
-        if not gif:
-            messagebox.showerror("错误", "请选择 GIF 文件")
+        path = self.file_path.get().strip()
+        if not path:
+            messagebox.showerror("错误", "请选择文件")
             return
+        if not os.path.exists(path):
+            messagebox.showerror("错误", "文件不存在")
+            return
+
         out = self.output_path.get().strip()
         if not out:
-            out = os.path.splitext(gif)[0] + ".litematic"
+            out = os.path.splitext(path)[0] + ".litematic"
             self.output_path.set(out)
 
-        try:
-            sz = self.size.get()
-            if sz <= 0:
-                raise ValueError("边长必须为正整数")
-        except Exception:
-            messagebox.showerror("错误", "边长必须为有效的正整数")
-            return
-
-        ver = self.version.get().strip()
-        if ver.lower() == "latest":
-            ver = str(LATEST_DATA_VERSION)
-
-        self.btn_convert.config(state="disabled", text="生成中...")
+        self.btn_convert.config(state="disabled", text="转换中...")
         self.progress.start(10)
+        self.log.config(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.config(state="disabled")
+
+        def callback(msg):
+            self.root.after(0, self.log_msg, msg)
 
         def worker():
             try:
-                def callback(msg):
-                    self.root.after(0, lambda: self.update_status(msg))
-
-                convert_gif(
-                    gif_path=gif,
+                convert_file(
+                    file_path=path,
                     output_path=out,
-                    target_width=sz,
-                    target_height=sz,
-                    rotate=self.rotate.get(),
-                    axis=self.axis.get(),
-                    direction=self.direction.get(),
+                    target_w=self.target_w.get(),
+                    target_h=self.target_h.get(),
+                    orientation=self.orientation.get(),
                     first_frame=self.first_frame.get(),
-                    version=ver,
+                    version=self.version.get(),
                     palette_path=self.palette_path.get() or None,
-                    pos=(self.pos_x.get(), self.pos_y.get(), self.pos_z.get()),
+                    rotate_angle=self.rotate_angle.get(),
+                    max_frames=self.max_frames.get(),
                     callback=callback
                 )
-                self.root.after(0, lambda: messagebox.showinfo("成功", f"转换完成！\n保存至：{out}"))
+                self.root.after(0, lambda: messagebox.showinfo("完成", f"保存至:\n{out}"))
             except Exception as e:
                 self.root.after(0, lambda: messagebox.showerror("错误", str(e)))
+                self.log_msg(f"错误: {e}")
             finally:
                 self.root.after(0, self.finish_conversion)
 
@@ -578,74 +754,32 @@ class Gif2LitematicaGUI:
     def finish_conversion(self):
         self.progress.stop()
         self.btn_convert.config(state="normal", text="开始转换")
-        self.update_status("就绪")
 
+# ========== CLI ==========
 def main_cli():
-    parser = argparse.ArgumentParser(
-        description="GIF to Litematica (三轴时间轴，支持边长设置)",
-        epilog="指定边长则生成正方形图像；也可分别指定宽高。若同时指定 --size 和 --width/--height，以 --size 为准。"
-    )
-    parser.add_argument("gif", help="输入 GIF 文件路径")
-    parser.add_argument("-o", "--output", help="输出 .litematic 文件路径")
-    parser.add_argument("--size", type=int, help="目标边长（方块数，正方形）")
-    parser.add_argument("--width", type=int, help="目标宽度（方块数）")
-    parser.add_argument("--height", type=int, help="目标高度（方块数）")
-    parser.add_argument("-v", "--version", type=str, default="1.20.1",
-                        help="Minecraft 版本（如 '1.20.1'）或数据版本号（如 '3465'），或 'latest'")
-    parser.add_argument("--rotate", type=int, choices=[0,90,180,270], default=0,
-                        help="顺时针旋转 (默认: 0)")
-    parser.add_argument("--axis", choices=['x','y','z'], default='y',
-                        help="时间轴所在轴向 (默认: y)")
-    parser.add_argument("--direction", type=int, choices=[1, -1], default=1,
-                        help="时间轴方向: 1 正向, -1 反向 (默认: 1)")
-    parser.add_argument("--first-frame", action="store_true", help="仅转换第一帧")
-    parser.add_argument("-p", "--palette", help="自定义调色板 JSON 文件")
-    parser.add_argument("--pos", type=int, nargs=3, default=[0,0,0], metavar=('X','Y','Z'),
-                        help="放置坐标 (默认: 0 0 0)")
+    parser = argparse.ArgumentParser(description="GIF/Video to Litematica (指定尺寸)")
+    parser.add_argument("file", help="输入文件 (GIF或视频)")
+    parser.add_argument("-o", "--output", help="输出 .litematic 路径")
+    parser.add_argument("-W", "--width", type=int, default=64, help="输出宽度 (像素)")
+    parser.add_argument("-H", "--height", type=int, default=64, help="输出高度 (像素)")
+    parser.add_argument("-v", "--version", type=str, default="1.20.1", help="Minecraft版本")
+    parser.add_argument("-p", "--palette", help="调色板 JSON")
+    parser.add_argument("--orientation", default="z+", choices=["z+","z-","y+","y-","x+","x-"], help="方向")
+    parser.add_argument("--first-frame", action="store_true", help="仅第一帧")
+    parser.add_argument("--rotate", type=int, default=0, choices=[0,90,180,270], help="旋转角度")
+    parser.add_argument("--max-frames", type=int, default=300, help="最大帧数")
     args = parser.parse_args()
 
-    if args.size is not None:
-        target_width = args.size
-        target_height = args.size
-    else:
-        target_width = args.width if args.width is not None else 16
-        target_height = args.height if args.height is not None else 16
-
-    if args.output is None:
-        args.output = os.path.splitext(args.gif)[0] + ".litematic"
-
-    if args.version.lower() == "latest":
-        version = str(LATEST_DATA_VERSION)
-    else:
-        version = args.version
-
+    out = args.output or os.path.splitext(args.file)[0] + ".litematic"
     def callback(msg):
         print(msg)
-
-    try:
-        convert_gif(
-            gif_path=args.gif,
-            output_path=args.output,
-            target_width=target_width,
-            target_height=target_height,
-            rotate=args.rotate,
-            axis=args.axis,
-            direction=args.direction,
-            first_frame=args.first_frame,
-            version=version,
-            palette_path=args.palette,
-            pos=tuple(args.pos),
-            callback=callback
-        )
-        print(f"成功生成 {args.output}")
-    except Exception as e:
-        print(f"错误：{e}", file=sys.stderr)
-        sys.exit(1)
+    convert_file(args.file, out, args.width, args.height, args.orientation, args.first_frame,
+                 args.version, args.palette, args.rotate, args.max_frames, callback)
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         main_cli()
     else:
         root = tk.Tk()
-        app = Gif2LitematicaGUI(root)
+        app = Gif2LitematicaAdvancedGUI(root)
         root.mainloop()
